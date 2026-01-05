@@ -1,89 +1,122 @@
 """
 MoE-CRL Inference and Evaluation Script
 
-Usage:
-    # Evaluate on test set
-    python scripts/inference_moe.py \
-        --checkpoint /path/to/checkpoint.ckpt \
-        --data_dir /srv/data/lily/data \
-        --dataset moe_data
+Uses trained experts + linear solver gate for inference.
+Gate solves: weights = argmin_w ||x - Σ w_k * x_k||² s.t. w on simplex
 
-    # Visualize weight predictions
-    python scripts/inference_moe.py \
-        --checkpoint /path/to/checkpoint.ckpt \
-        --data_dir /srv/data/lily/data \
-        --visualize --output_dir ./results
+Usage:
+    # Inference with checkpoint list
+    python scripts/inference_moe.py --ckpt_list /path/to/expert_checkpoints.yaml
+
+    # Inference with individual checkpoints
+    python scripts/inference_moe.py --ckpts expert0.ckpt expert1.ckpt expert2.ckpt
+
+    # With visualization
+    python scripts/inference_moe.py --ckpt_list /path/to/expert_checkpoints.yaml --visualize
 """
 
 import os
+import yaml
 import argparse
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from LiLY.modules.moe_process import MoEProcess
+from LiLY.modules.moe_process import SingleExpert, MoEInference
 from LiLY.datasets.moe_dataset import MoEDataset
-from LiLY.tools.moe_data_generator import (
-    TriangleVisualizer,
-    compute_weight_metrics
-)
+from LiLY.tools.moe_data_generator import TriangleVisualizer
+from LiLY.modules.metrics.correlation import compute_mcc
 
 
-def load_model(checkpoint_path: str, device: str = 'cuda') -> MoEProcess:
-    """Load trained model from checkpoint"""
-    model = MoEProcess.load_from_checkpoint(checkpoint_path)
-    model = model.to(device)
-    model.eval()
-    return model
+def load_experts(ckpt_list_path=None, ckpt_paths=None, device='cpu'):
+    """Load trained experts from checkpoints"""
+
+    if ckpt_list_path is not None:
+        with open(ckpt_list_path, 'r') as f:
+            ckpt_dict = yaml.safe_load(f)
+        # Sort by expert_id
+        ckpt_paths = [ckpt_dict[k] for k in sorted(ckpt_dict.keys())]
+
+    experts = []
+    for i, ckpt_path in enumerate(ckpt_paths):
+        print(f"Loading expert {i} from {ckpt_path}")
+        expert = SingleExpert.load_from_checkpoint(ckpt_path, map_location=device)
+        expert.to(device)
+        expert.eval()
+        experts.append(expert)
+
+    return experts
 
 
-def evaluate(model, dataloader, device='cuda'):
+def evaluate(moe_inference, dataloader, device='cpu'):
     """
     Evaluate model on dataset
 
     Returns:
         dict with metrics
     """
-    model.eval()
-
     all_z_true = []
     all_z_pred = []
     all_weights_true = []
     all_weights_pred = []
+    all_recon_mse = []
 
-    with torch.no_grad():
-        for batch in dataloader:
-            x = batch['x'].to(device)
-            z_true = batch['z']
-            weights_true = batch['weights']
+    for batch in dataloader:
+        x = batch['x'].to(device)
+        z_true = batch['z']
+        weights_true = batch['weights']
 
-            # Forward pass
-            zs, mus, logvars, weights_pred = model(batch={'x': x})
+        # Inference with linear solver
+        x_recon, weights_pred, expert_recons = moe_inference.infer(x)
 
-            # Collect results
-            all_z_true.append(z_true.cpu().numpy())
-            all_z_pred.append(mus.cpu().numpy())
-            all_weights_true.append(weights_true[:, model.lag:, :].cpu().numpy())
-            all_weights_pred.append(weights_pred.cpu().numpy())
+        # Compute reconstruction MSE
+        recon_mse = torch.mean((x - x_recon) ** 2, dim=(1, 2)).cpu().numpy()
+        all_recon_mse.append(recon_mse)
+
+        # Get combined latents
+        latents, _ = moe_inference.get_latents(x)
+        weights_torch = torch.tensor(weights_pred, dtype=torch.float32, device=device)
+        z_pred = torch.zeros_like(latents[0])
+        for k, lat in enumerate(latents):
+            z_pred += weights_torch[:, k:k+1, None] * lat
+
+        # Collect results
+        all_z_true.append(z_true.numpy())
+        all_z_pred.append(z_pred.cpu().numpy())
+
+        # Average weights over time for comparison
+        avg_weights_true = weights_true.mean(dim=1).numpy()  # [BS, K]
+        all_weights_true.append(avg_weights_true)
+        all_weights_pred.append(weights_pred)
 
     # Concatenate
     z_true = np.concatenate(all_z_true, axis=0)
     z_pred = np.concatenate(all_z_pred, axis=0)
     weights_true = np.concatenate(all_weights_true, axis=0)
     weights_pred = np.concatenate(all_weights_pred, axis=0)
+    recon_mse = np.concatenate(all_recon_mse, axis=0)
 
     # Compute weight metrics
-    weight_metrics = compute_weight_metrics(weights_true, weights_pred)
+    weight_mse = np.mean((weights_true - weights_pred) ** 2)
+    weight_mae = np.mean(np.abs(weights_true - weights_pred))
+
+    # Cosine similarity
+    dot = np.sum(weights_true * weights_pred, axis=1)
+    norm_true = np.linalg.norm(weights_true, axis=1)
+    norm_pred = np.linalg.norm(weights_pred, axis=1)
+    cosine_sim = np.mean(dot / (norm_true * norm_pred + 1e-8))
 
     # Compute MCC for latent recovery
-    from LiLY.modules.metrics.correlation import compute_mcc
     z_true_flat = z_true.reshape(-1, z_true.shape[-1]).T
     z_pred_flat = z_pred.reshape(-1, z_pred.shape[-1]).T
     mcc = compute_mcc(z_pred_flat, z_true_flat, method='Pearson')
 
     results = {
         'mcc': mcc,
-        **weight_metrics,
+        'recon_mse': np.mean(recon_mse),
+        'weight_mse': weight_mse,
+        'weight_mae': weight_mae,
+        'cosine_similarity': cosine_sim,
         'z_true': z_true,
         'z_pred': z_pred,
         'weights_true': weights_true,
@@ -93,59 +126,75 @@ def evaluate(model, dataloader, device='cuda'):
     return results
 
 
-def visualize_results(results, output_dir, n_samples=4):
-    """
-    Visualize weight prediction results
-
-    Args:
-        results: dict from evaluate()
-        output_dir: output directory
-        n_samples: number of samples to visualize
-    """
+def visualize_results(results, output_dir, n_experts=3):
+    """Visualize weight prediction results"""
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
 
     os.makedirs(output_dir, exist_ok=True)
 
-    viz = TriangleVisualizer()
     weights_true = results['weights_true']
     weights_pred = results['weights_pred']
 
-    # Visualize individual trajectories
-    n_samples = min(n_samples, len(weights_true))
+    if n_experts == 3:
+        # Simplex visualization
+        viz = TriangleVisualizer()
 
-    for i in range(n_samples):
-        fig = viz.compare_trajectories(
-            weights_true[i],
-            weights_pred[i],
-            title=f'Sample {i}: GT vs Predicted Weights'
-        )
-        plt.savefig(
-            os.path.join(output_dir, f'trajectory_comparison_{i}.png'),
-            dpi=150, bbox_inches='tight'
-        )
+        fig, axes = plt.subplots(1, 2, figsize=(14, 6))
+
+        # True weights
+        ax = axes[0]
+        viz._draw_triangle(ax)
+        points = np.array([viz.weights_to_point(w) for w in weights_true])
+        ax.scatter(points[:, 0], points[:, 1], c='blue', alpha=0.5, s=20)
+        ax.set_title('Ground Truth Weights')
+
+        # Predicted weights
+        ax = axes[1]
+        viz._draw_triangle(ax)
+        points = np.array([viz.weights_to_point(w) for w in weights_pred])
+        ax.scatter(points[:, 0], points[:, 1], c='red', alpha=0.5, s=20)
+        ax.set_title('Predicted Weights (Linear Solver)')
+
+        plt.tight_layout()
+        plt.savefig(os.path.join(output_dir, 'weights_simplex.png'),
+                    dpi=150, bbox_inches='tight')
         plt.close()
 
-        # Time series plot
-        fig = viz.plot_weight_timeseries(
-            weights_true[i],
-            weights_pred[i],
-            title=f'Sample {i}: Weight Time Series'
-        )
-        plt.savefig(
-            os.path.join(output_dir, f'timeseries_{i}.png'),
-            dpi=150, bbox_inches='tight'
-        )
-        plt.close()
+    # Per-expert scatter plot
+    fig, axes = plt.subplots(1, n_experts, figsize=(5*n_experts, 5))
+    if n_experts == 1:
+        axes = [axes]
 
-    # Summary plot: aggregate metrics
-    fig, ax = plt.subplots(figsize=(10, 6))
-    metrics = ['mse', 'mae', 'cosine_similarity', 'js_divergence']
+    for k in range(n_experts):
+        ax = axes[k]
+        ax.scatter(weights_true[:, k], weights_pred[:, k], alpha=0.5, s=20)
+        ax.plot([0, 1], [0, 1], 'k--', lw=1)
+        ax.set_xlabel(f'True w_{k}')
+        ax.set_ylabel(f'Predicted w_{k}')
+        ax.set_title(f'Expert {k}')
+        ax.set_xlim(-0.05, 1.05)
+        ax.set_ylim(-0.05, 1.05)
+
+        # Compute correlation
+        corr = np.corrcoef(weights_true[:, k], weights_pred[:, k])[0, 1]
+        ax.text(0.05, 0.95, f'r = {corr:.3f}', transform=ax.transAxes,
+                fontsize=12, verticalalignment='top')
+
+    plt.tight_layout()
+    plt.savefig(os.path.join(output_dir, 'weights_scatter.png'),
+                dpi=150, bbox_inches='tight')
+    plt.close()
+
+    # Metrics summary
+    fig, ax = plt.subplots(figsize=(8, 5))
+    metrics = ['mcc', 'recon_mse', 'weight_mse', 'cosine_similarity']
     values = [results.get(m, 0) for m in metrics]
-    bars = ax.bar(metrics, values, color=['#e74c3c', '#3498db', '#2ecc71', '#9b59b6'])
+    colors = ['#2ecc71', '#e74c3c', '#3498db', '#9b59b6']
+    bars = ax.bar(metrics, values, color=colors)
     ax.set_ylabel('Value')
-    ax.set_title(f'Weight Prediction Metrics (MCC: {results["mcc"]:.4f})')
+    ax.set_title('Evaluation Metrics')
 
     for bar, val in zip(bars, values):
         ax.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 0.01,
@@ -160,13 +209,20 @@ def visualize_results(results, output_dir, n_samples=4):
 
 
 def main(args):
-    device = 'cuda' if torch.cuda.is_available() and not args.cpu else 'cpu'
+    device = 'cuda' if torch.cuda.is_available() and args.gpu else 'cpu'
     print(f"Using device: {device}")
 
-    # Load model
-    print(f"Loading model from: {args.checkpoint}")
-    model = load_model(args.checkpoint, device)
-    print(f"Model loaded: {model.n_experts} experts, z_dim={model.z_dim}, lag={model.lag}")
+    # Load experts
+    experts = load_experts(
+        ckpt_list_path=args.ckpt_list,
+        ckpt_paths=args.ckpts,
+        device=device
+    )
+    n_experts = len(experts)
+    print(f"Loaded {n_experts} experts")
+
+    # Create MoE inference wrapper with linear solver
+    moe_inference = MoEInference(experts, device=device)
 
     # Load test data
     test_data = MoEDataset(
@@ -184,31 +240,30 @@ def main(args):
     )
 
     # Evaluate
-    print("\nEvaluating...")
-    results = evaluate(model, test_loader, device)
+    print("\nEvaluating with linear solver gate...")
+    results = evaluate(moe_inference, test_loader, device)
 
     # Print metrics
-    print("\n" + "=" * 50)
-    print("Evaluation Results")
-    print("=" * 50)
+    print("\n" + "=" * 60)
+    print("Evaluation Results (Linear Solver Gate)")
+    print("=" * 60)
     print(f"MCC (latent recovery):     {results['mcc']:.4f}")
-    print(f"Weight MSE:                {results['mse']:.6f}")
-    print(f"Weight MAE:                {results['mae']:.6f}")
+    print(f"Reconstruction MSE:        {results['recon_mse']:.6f}")
+    print(f"Weight MSE:                {results['weight_mse']:.6f}")
+    print(f"Weight MAE:                {results['weight_mae']:.6f}")
     print(f"Weight Cosine Similarity:  {results['cosine_similarity']:.4f}")
-    print(f"Weight JS Divergence:      {results['js_divergence']:.6f}")
-    print("=" * 50)
+    print("=" * 60)
 
     # Visualize if requested
     if args.visualize:
         output_dir = args.output_dir or './moe_results'
-        visualize_results(results, output_dir, n_samples=args.n_vis)
+        visualize_results(results, output_dir, n_experts)
 
     # Save results if requested
     if args.save_results:
-        output_path = os.path.join(
-            args.output_dir or '.',
-            'evaluation_results.npz'
-        )
+        output_dir = args.output_dir or '.'
+        os.makedirs(output_dir, exist_ok=True)
+        output_path = os.path.join(output_dir, 'evaluation_results.npz')
         np.savez(
             output_path,
             z_true=results['z_true'],
@@ -216,10 +271,10 @@ def main(args):
             weights_true=results['weights_true'],
             weights_pred=results['weights_pred'],
             mcc=results['mcc'],
-            mse=results['mse'],
-            mae=results['mae'],
-            cosine_similarity=results['cosine_similarity'],
-            js_divergence=results['js_divergence']
+            recon_mse=results['recon_mse'],
+            weight_mse=results['weight_mse'],
+            weight_mae=results['weight_mae'],
+            cosine_similarity=results['cosine_similarity']
         )
         print(f"\nResults saved to: {output_path}")
 
@@ -228,16 +283,24 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="MoE-CRL Inference")
 
     parser.add_argument(
-        '--checkpoint', '-c',
+        '--ckpt_list',
         type=str,
-        required=True,
-        help='Path to model checkpoint'
+        default=None,
+        help='Path to expert_checkpoints.yaml'
+    )
+
+    parser.add_argument(
+        '--ckpts',
+        type=str,
+        nargs='+',
+        default=None,
+        help='Paths to individual expert checkpoints'
     )
 
     parser.add_argument(
         '--data_dir',
         type=str,
-        default='/srv/data/lily/data',
+        default='/srv/data/lily',
         help='Data directory'
     )
 
@@ -256,6 +319,12 @@ if __name__ == "__main__":
     )
 
     parser.add_argument(
+        '--gpu',
+        action='store_true',
+        help='Use GPU if available'
+    )
+
+    parser.add_argument(
         '--visualize',
         action='store_true',
         help='Generate visualizations'
@@ -269,23 +338,14 @@ if __name__ == "__main__":
     )
 
     parser.add_argument(
-        '--n_vis',
-        type=int,
-        default=4,
-        help='Number of samples to visualize'
-    )
-
-    parser.add_argument(
         '--save_results',
         action='store_true',
         help='Save evaluation results to npz'
     )
 
-    parser.add_argument(
-        '--cpu',
-        action='store_true',
-        help='Force CPU inference'
-    )
-
     args = parser.parse_args()
+
+    if args.ckpt_list is None and args.ckpts is None:
+        parser.error("Either --ckpt_list or --ckpts must be provided")
+
     main(args)

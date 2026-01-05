@@ -1,13 +1,14 @@
 """
 MoE-CRL: Mixture of Experts Causal Representation Learning
 
-Model architecture following TDRL's design with MoE prior.
+Correct Design:
+1. Training: Each expert is trained independently on its corresponding domain
+2. Inference: Linear solver finds optimal weights to combine expert reconstructions
 
-Key components:
-1. VAE Encoder: x_t -> z_t
-2. Weight Predictor: (z_t, z_history) -> weights_pred
-3. MoE Transition Prior: weighted combination of expert priors
-4. Decoder: z_t -> x_recon
+Key insight:
+- Experts are NOT trained jointly
+- Gate is a linear solver (not a neural network)
+- weights = argmin_w ||x - Σ w_k * x_k||² s.t. w on simplex
 """
 
 import torch
@@ -16,70 +17,55 @@ import torch.nn as nn
 import pytorch_lightning as pl
 import torch.distributions as D
 from torch.nn import functional as F
+from scipy.optimize import minimize
 
 from .components.beta import BetaVAE_MLP
-from .components.mlp import MLPEncoder, MLPDecoder, NLayerLeakyMLP
-from .components.base import GroupLinearLayer
+from .components.mlp import NLayerLeakyMLP
 from .metrics.correlation import compute_mcc
 
 
-class MoETransitionPrior(nn.Module):
+class ExpertTransitionPrior(nn.Module):
     """
-    Mixture of Experts Transition Prior
+    Single Expert Transition Prior
 
-    p(z_t | z_{t-L:t-1}) = sum_k w_k * N(z_t | f_k(z_history), sigma_k)
+    p(z_t | z_{t-L:t-1}) = N(z_t | f(z_history), sigma)
 
-    Each expert k has:
-    - Distinct transition function f_k
-    - Expert-specific noise variance sigma_k (for identifiability)
+    Each expert learns transitions for ONE specific mechanism/domain.
     """
 
     def __init__(
         self,
         lags: int,
         latent_size: int,
-        n_experts: int = 3,
         hidden_dim: int = 64,
         num_layers: int = 3
     ):
         super().__init__()
         self.L = lags
         self.latent_size = latent_size
-        self.n_experts = n_experts
 
-        # Expert-specific transition networks
-        # Each expert: (z_history, z_t) -> residual
-        self.experts = nn.ModuleList([
-            nn.ModuleList([
-                NLayerLeakyMLP(
-                    in_features=lags * latent_size + 1,
-                    out_features=1,
-                    num_layers=num_layers,
-                    hidden_dim=hidden_dim
-                ) for _ in range(latent_size)
-            ]) for _ in range(n_experts)
+        # Transition network for this expert
+        self.transition_nets = nn.ModuleList([
+            NLayerLeakyMLP(
+                in_features=lags * latent_size + 1,
+                out_features=1,
+                num_layers=num_layers,
+                hidden_dim=hidden_dim
+            ) for _ in range(latent_size)
         ])
 
-        # Expert-specific log noise variance (learnable, for identifiability)
-        # Shape: [n_experts, latent_size]
-        self.expert_log_var = nn.Parameter(
-            torch.randn(n_experts, latent_size) * 0.1 - 1.0
-        )
+        # Learnable log variance for this expert
+        self.log_var = nn.Parameter(torch.randn(latent_size) * 0.1 - 1.0)
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        weights: torch.Tensor
-    ) -> tuple:
+    def forward(self, x: torch.Tensor) -> tuple:
         """
-        Compute MoE transition prior
+        Compute transition prior residuals
 
         Args:
             x: [BS, T, D] latent sequence
-            weights: [BS, T, K] or [BS, K] mechanism weights
 
         Returns:
-            residuals: [BS, T-L, D] transition residuals
+            residuals: [BS, T-L, D] normalized transition residuals
             log_abs_det_jacobian: [BS] log determinant
         """
         batch_size, length, input_dim = x.shape
@@ -92,174 +78,59 @@ class MoETransitionPrior(nn.Module):
         xx, yy = x[:, -1:], x[:, :-1]  # current, history
         yy = yy.reshape(-1, self.L * input_dim)  # [BS*(T-L), L*D]
 
-        # Handle weights shape
-        if weights.dim() == 3:
-            # [BS, T, K] -> [BS, T-L, K] (use weights for current timesteps)
-            weights = weights[:, self.L:, :]
-            weights = weights.reshape(-1, self.n_experts)  # [BS*(T-L), K]
-        else:
-            # [BS, K] -> broadcast to [BS*(T-L), K]
-            weights = weights.unsqueeze(1).expand(-1, length - self.L, -1)
-            weights = weights.reshape(-1, self.n_experts)
+        # Compute residuals
+        residuals = []
+        for i in range(input_dim):
+            inputs = torch.cat((yy, xx[:, :, i]), dim=-1)
+            residual = self.transition_nets[i](inputs)
+            residuals.append(residual)
 
-        # Compute weighted residuals from all experts
-        all_residuals = []
-        all_log_vars = []
+        residuals = torch.cat(residuals, dim=-1)  # [BS*(T-L), D]
 
-        for k in range(self.n_experts):
-            expert_residuals = []
-            for i in range(input_dim):
-                inputs = torch.cat((yy, xx[:, :, i]), dim=-1)
-                residual = self.experts[k][i](inputs)
-                expert_residuals.append(residual)
-
-            expert_residuals = torch.cat(expert_residuals, dim=-1)  # [BS*(T-L), D]
-            all_residuals.append(expert_residuals)
-
-            # Expert-specific variance
-            log_var = self.expert_log_var[k].unsqueeze(0)  # [1, D]
-            all_log_vars.append(log_var)
-
-        # Stack expert outputs
-        all_residuals = torch.stack(all_residuals, dim=1)  # [BS*(T-L), K, D]
-        all_log_vars = torch.stack(all_log_vars, dim=0)  # [K, D]
-
-        # Weighted combination of residuals
-        weights_expanded = weights.unsqueeze(-1)  # [BS*(T-L), K, 1]
-        weighted_residuals = (all_residuals * weights_expanded).sum(dim=1)  # [BS*(T-L), D]
-
-        # Weighted combination of variances (for identifiability)
-        # sigma^2 = sum_k w_k * sigma_k^2
-        expert_vars = torch.exp(all_log_vars)  # [K, D]
-        weighted_var = torch.matmul(weights, expert_vars)  # [BS*(T-L), D]
-        weighted_log_var = torch.log(weighted_var + 1e-8)
-
-        # Normalize residuals by weighted std
-        weighted_std = torch.sqrt(weighted_var + 1e-8)
-        normalized_residuals = weighted_residuals / weighted_std
+        # Normalize by learned std
+        std = torch.exp(0.5 * self.log_var)
+        normalized_residuals = residuals / std
 
         # Reshape back
         normalized_residuals = normalized_residuals.reshape(batch_size, -1, input_dim)
 
-        # Log determinant (from variance normalization)
-        log_abs_det_jacobian = -0.5 * weighted_log_var.sum(dim=-1)
-        log_abs_det_jacobian = log_abs_det_jacobian.reshape(batch_size, -1).sum(dim=-1)
+        # Log determinant
+        log_abs_det_jacobian = -0.5 * self.log_var.sum() * (length - self.L)
+        log_abs_det_jacobian = log_abs_det_jacobian.expand(batch_size)
 
         return normalized_residuals, log_abs_det_jacobian
 
 
-class WeightPredictor(nn.Module):
+class SingleExpert(pl.LightningModule):
     """
-    Predicts mechanism weights from latent states
+    Single Expert for one mechanism/domain
 
-    weights_pred = softmax(MLP(z_t, z_history))
-    """
-
-    def __init__(
-        self,
-        latent_size: int,
-        lags: int,
-        n_experts: int = 3,
-        hidden_dim: int = 64,
-        num_layers: int = 2
-    ):
-        super().__init__()
-        self.latent_size = latent_size
-        self.lags = lags
-        self.n_experts = n_experts
-
-        # MLP: (z_t, z_history) -> logits
-        input_dim = latent_size * (lags + 1)
-        self.mlp = NLayerLeakyMLP(
-            in_features=input_dim,
-            out_features=n_experts,
-            num_layers=num_layers,
-            hidden_dim=hidden_dim
-        )
-
-    def forward(self, z: torch.Tensor) -> torch.Tensor:
-        """
-        Predict weights from latent sequence
-
-        Args:
-            z: [BS, T, D] latent sequence
-
-        Returns:
-            weights: [BS, T-L, K] predicted weights (on simplex)
-        """
-        batch_size, length, latent_dim = z.shape
-
-        # Unfold to get (current, history) pairs
-        z_unfolded = z.unfold(dimension=1, size=self.lags + 1, step=1)
-        z_unfolded = torch.swapaxes(z_unfolded, 2, 3)  # [BS, T-L, L+1, D]
-
-        # Flatten history + current
-        z_flat = z_unfolded.reshape(batch_size, -1, (self.lags + 1) * latent_dim)
-
-        # Predict logits and apply softmax
-        logits = self.mlp(z_flat)  # [BS, T-L, K]
-        weights = F.softmax(logits, dim=-1)
-
-        return weights
-
-
-class MoEProcess(pl.LightningModule):
-    """
-    MoE-CRL: Mixture of Experts Causal Representation Learning
-
-    Architecture:
-    1. Encoder: x_t -> (mu, logvar) -> z_t
-    2. Weight Predictor: (z_t, z_history) -> weights
-    3. MoE Transition Prior: p(z_t | z_history, weights)
-    4. Decoder: z_t -> x_recon
-
-    Training:
-    - ELBO loss with MoE prior
-    - Optional weight supervision (if ground truth available)
+    This is a standard VAE with transition prior, trained on data from ONE domain.
     """
 
     def __init__(
         self,
         input_dim: int,
-        length: int,
         z_dim: int,
         lag: int,
-        n_experts: int = 3,
+        expert_id: int = 0,
         hidden_dim: int = 128,
         lr: float = 1e-4,
         beta: float = 0.0025,
         gamma: float = 0.0075,
-        weight_supervision: float = 0.0,  # Weight for supervised loss
         decoder_dist: str = 'gaussian',
         correlation: str = 'Pearson'
     ):
-        """
-        Args:
-            input_dim: Observation dimension
-            length: Sequence length
-            z_dim: Latent dimension
-            lag: Temporal lag
-            n_experts: Number of experts (K=3 for visualization)
-            hidden_dim: Hidden dimension for networks
-            lr: Learning rate
-            beta: KLD weight for initial timesteps
-            gamma: KLD weight for transition prior
-            weight_supervision: Weight for supervised weight prediction loss
-            decoder_dist: Decoder distribution type
-            correlation: Correlation type for MCC
-        """
         super().__init__()
         self.save_hyperparameters()
 
+        self.expert_id = expert_id
         self.z_dim = z_dim
         self.lag = lag
         self.input_dim = input_dim
-        self.n_experts = n_experts
         self.lr = lr
-        self.length = length
         self.beta = beta
         self.gamma = gamma
-        self.weight_supervision = weight_supervision
         self.correlation = correlation
         self.decoder_dist = decoder_dist
 
@@ -270,36 +141,20 @@ class MoEProcess(pl.LightningModule):
             hidden_dim=hidden_dim
         )
 
-        # Weight Predictor
-        self.weight_predictor = WeightPredictor(
-            latent_size=z_dim,
+        # Transition Prior for this expert
+        self.transition_prior = ExpertTransitionPrior(
             lags=lag,
-            n_experts=n_experts,
+            latent_size=z_dim,
             hidden_dim=hidden_dim
         )
 
-        # MoE Transition Prior
-        self.transition_prior = MoETransitionPrior(
-            lags=lag,
-            latent_size=z_dim,
-            n_experts=n_experts,
-            hidden_dim=hidden_dim
-        )
-
-        # Base distribution for residuals
+        # Base distribution
         self.register_buffer('base_dist_mean', torch.zeros(self.z_dim))
         self.register_buffer('base_dist_var', torch.eye(self.z_dim))
 
     @property
     def base_dist(self):
         return D.MultivariateNormal(self.base_dist_mean, self.base_dist_var)
-
-    def reparameterize(self, mean, logvar, random_sampling=True):
-        if random_sampling:
-            eps = torch.randn_like(logvar)
-            std = torch.exp(0.5 * logvar)
-            return mean + eps * std
-        return mean
 
     def reconstruction_loss(self, x, x_recon, distribution):
         batch_size = x.size(0)
@@ -312,23 +167,31 @@ class MoEProcess(pl.LightningModule):
             return F.mse_loss(x_recon, x, reduction='sum') / batch_size
         return F.mse_loss(x_recon, x, reduction='sum') / batch_size
 
-    def forward(self, batch):
-        x = batch['x']
+    def encode(self, x: torch.Tensor) -> tuple:
+        """Encode observations to latent"""
         batch_size, length, _ = x.shape
         x_flat = x.view(-1, self.input_dim)
-
-        # Encode
         _, mus, logvars, zs = self.net(x_flat)
-
-        # Reshape to sequence
-        zs = zs.reshape(batch_size, length, self.z_dim)
         mus = mus.reshape(batch_size, length, self.z_dim)
         logvars = logvars.reshape(batch_size, length, self.z_dim)
+        zs = zs.reshape(batch_size, length, self.z_dim)
+        return mus, logvars, zs
 
-        # Predict weights
-        weights_pred = self.weight_predictor(zs)  # [BS, T-L, K]
+    def decode(self, z: torch.Tensor) -> torch.Tensor:
+        """Decode latent to observations"""
+        batch_size, length, _ = z.shape
+        z_flat = z.view(-1, self.z_dim)
+        x_recon = self.net.decoder(z_flat)
+        return x_recon.view(batch_size, length, self.input_dim)
 
-        return zs, mus, logvars, weights_pred
+    def reconstruct(self, x: torch.Tensor) -> torch.Tensor:
+        """Full reconstruction: x -> z -> x_recon"""
+        mus, _, _ = self.encode(x)
+        return self.decode(mus)
+
+    def forward(self, x: torch.Tensor):
+        """Forward pass returning reconstruction"""
+        return self.reconstruct(x)
 
     def training_step(self, batch, batch_idx):
         x = batch['x']
@@ -344,9 +207,6 @@ class MoEProcess(pl.LightningModule):
         logvars = logvars.reshape(batch_size, length, self.z_dim)
         zs = zs.reshape(batch_size, length, self.z_dim)
 
-        # Predict weights from latents
-        weights_pred = self.weight_predictor(zs)  # [BS, T-L, K]
-
         # Reconstruction loss
         recon_loss = self.reconstruction_loss(
             x[:, :self.lag], x_recon[:, :self.lag], self.decoder_dist
@@ -354,7 +214,7 @@ class MoEProcess(pl.LightningModule):
             x[:, self.lag:], x_recon[:, self.lag:], self.decoder_dist
         ) / (length - self.lag)
 
-        # KLD for initial timesteps (standard normal prior)
+        # KLD for initial timesteps
         q_dist = D.Normal(mus, torch.exp(logvars / 2))
         log_qz = q_dist.log_prob(zs)
 
@@ -366,14 +226,9 @@ class MoEProcess(pl.LightningModule):
         log_qz_normal = torch.sum(torch.sum(log_qz[:, :self.lag], dim=-1), dim=-1)
         kld_normal = (log_qz_normal - log_pz_normal).mean()
 
-        # KLD for transition prior (MoE)
-        # Pad weights for full sequence
-        weights_full = torch.zeros(batch_size, length, self.n_experts, device=x.device)
-        weights_full[:, :self.lag, :] = 1.0 / self.n_experts  # Uniform for initial
-        weights_full[:, self.lag:, :] = weights_pred
-
+        # KLD for transition prior
         log_qz_trans = log_qz[:, self.lag:]
-        residuals, logabsdet = self.transition_prior(zs, weights_full)
+        residuals, logabsdet = self.transition_prior(zs)
         log_pz_trans = torch.sum(self.base_dist.log_prob(residuals), dim=1) + logabsdet
         kld_trans = (torch.sum(torch.sum(log_qz_trans, dim=-1), dim=-1) - log_pz_trans) / (length - self.lag)
         kld_trans = kld_trans.mean()
@@ -381,17 +236,10 @@ class MoEProcess(pl.LightningModule):
         # Total loss
         loss = recon_loss + self.beta * kld_normal + self.gamma * kld_trans
 
-        # Optional weight supervision
-        if self.weight_supervision > 0 and 'weights' in batch:
-            weights_true = batch['weights'][:, self.lag:, :]
-            weight_loss = F.mse_loss(weights_pred, weights_true)
-            loss = loss + self.weight_supervision * weight_loss
-            self.log("train_weight_loss", weight_loss)
-
-        self.log("train_elbo_loss", loss)
-        self.log("train_recon_loss", recon_loss)
-        self.log("train_kld_normal", kld_normal)
-        self.log("train_kld_trans", kld_trans)
+        self.log(f"expert{self.expert_id}_train_loss", loss)
+        self.log(f"expert{self.expert_id}_recon_loss", recon_loss)
+        self.log(f"expert{self.expert_id}_kld_normal", kld_normal)
+        self.log(f"expert{self.expert_id}_kld_trans", kld_trans)
 
         return loss
 
@@ -409,10 +257,7 @@ class MoEProcess(pl.LightningModule):
         logvars = logvars.reshape(batch_size, length, self.z_dim)
         zs = zs.reshape(batch_size, length, self.z_dim)
 
-        # Predict weights
-        weights_pred = self.weight_predictor(zs)
-
-        # Compute losses (same as training)
+        # Losses
         recon_loss = self.reconstruction_loss(
             x[:, :self.lag], x_recon[:, :self.lag], self.decoder_dist
         ) + self.reconstruction_loss(
@@ -430,12 +275,8 @@ class MoEProcess(pl.LightningModule):
         log_qz_normal = torch.sum(torch.sum(log_qz[:, :self.lag], dim=-1), dim=-1)
         kld_normal = (log_qz_normal - log_pz_normal).mean()
 
-        weights_full = torch.zeros(batch_size, length, self.n_experts, device=x.device)
-        weights_full[:, :self.lag, :] = 1.0 / self.n_experts
-        weights_full[:, self.lag:, :] = weights_pred
-
         log_qz_trans = log_qz[:, self.lag:]
-        residuals, logabsdet = self.transition_prior(zs, weights_full)
+        residuals, logabsdet = self.transition_prior(zs)
         log_pz_trans = torch.sum(self.base_dist.log_prob(residuals), dim=1) + logabsdet
         kld_trans = (torch.sum(torch.sum(log_qz_trans, dim=-1), dim=-1) - log_pz_trans) / (length - self.lag)
         kld_trans = kld_trans.mean()
@@ -447,39 +288,11 @@ class MoEProcess(pl.LightningModule):
             zt_recon = mus.view(-1, self.z_dim).T.detach().cpu().numpy()
             zt_true = batch['z'].view(-1, self.z_dim).T.detach().cpu().numpy()
             mcc = compute_mcc(zt_recon, zt_true, self.correlation)
-            self.log("val_mcc", mcc)
+            self.log(f"expert{self.expert_id}_val_mcc", mcc)
 
-        # Weight prediction accuracy
-        if 'weights' in batch:
-            weights_true = batch['weights'][:, self.lag:, :]
-            weight_mse = F.mse_loss(weights_pred, weights_true)
-            self.log("val_weight_mse", weight_mse)
-
-        self.log("val_elbo_loss", loss)
-        self.log("val_recon_loss", recon_loss)
-        self.log("val_kld_normal", kld_normal)
-        self.log("val_kld_trans", kld_trans)
+        self.log(f"expert{self.expert_id}_val_loss", loss)
 
         return loss
-
-    def predict_weights(self, x: torch.Tensor) -> torch.Tensor:
-        """
-        Predict mechanism weights from observations
-
-        Args:
-            x: [BS, T, x_dim] observations
-
-        Returns:
-            weights: [BS, T-L, K] predicted weights
-        """
-        self.eval()
-        with torch.no_grad():
-            batch_size, length, _ = x.shape
-            x_flat = x.view(-1, self.input_dim)
-            _, mus, _, _ = self.net(x_flat)
-            zs = mus.reshape(batch_size, length, self.z_dim)
-            weights = self.weight_predictor(zs)
-        return weights
 
     def configure_optimizers(self):
         return torch.optim.AdamW(
@@ -488,3 +301,159 @@ class MoEProcess(pl.LightningModule):
             betas=(0.9, 0.999),
             weight_decay=0.0001
         )
+
+
+class LinearGate:
+    """
+    Linear Solver Gate for MoE inference
+
+    Given K expert reconstructions, find optimal weights on simplex:
+    weights = argmin_w ||x - Σ w_k * x_k||²
+    s.t. w_k >= 0, Σ w_k = 1
+    """
+
+    def __init__(self, n_experts: int):
+        self.n_experts = n_experts
+
+    def solve(self, x: np.ndarray, expert_recons: list) -> np.ndarray:
+        """
+        Solve for optimal weights
+
+        Args:
+            x: [T, D] or [D] original observation
+            expert_recons: list of K arrays, each [T, D] or [D]
+
+        Returns:
+            weights: [K] optimal weights on simplex
+        """
+        x_flat = x.flatten()
+        X = np.stack([r.flatten() for r in expert_recons], axis=1)  # [T*D, K]
+
+        # Objective: ||x - X @ w||²
+        def objective(w):
+            return np.sum((x_flat - X @ w) ** 2)
+
+        # Constraints: simplex
+        constraints = [
+            {'type': 'eq', 'fun': lambda w: np.sum(w) - 1.0}  # sum = 1
+        ]
+        bounds = [(0, 1) for _ in range(self.n_experts)]  # w_k >= 0
+
+        # Initial guess: uniform
+        w0 = np.ones(self.n_experts) / self.n_experts
+
+        # Solve
+        result = minimize(
+            objective,
+            w0,
+            method='SLSQP',
+            bounds=bounds,
+            constraints=constraints
+        )
+
+        return result.x
+
+    def solve_batch(self, x: np.ndarray, expert_recons: list) -> np.ndarray:
+        """
+        Solve for optimal weights for a batch
+
+        Args:
+            x: [BS, T, D] original observations
+            expert_recons: list of K arrays, each [BS, T, D]
+
+        Returns:
+            weights: [BS, K] optimal weights
+        """
+        batch_size = x.shape[0]
+        weights = np.zeros((batch_size, self.n_experts))
+
+        for i in range(batch_size):
+            recons_i = [r[i] for r in expert_recons]
+            weights[i] = self.solve(x[i], recons_i)
+
+        return weights
+
+
+class MoEInference:
+    """
+    MoE-CRL Inference with trained experts and linear gate
+    """
+
+    def __init__(self, experts: list, device='cpu'):
+        """
+        Args:
+            experts: list of K trained SingleExpert models
+        """
+        self.experts = experts
+        self.n_experts = len(experts)
+        self.gate = LinearGate(self.n_experts)
+        self.device = device
+
+        for expert in self.experts:
+            expert.to(device)
+            expert.eval()
+
+    def infer(self, x: torch.Tensor) -> tuple:
+        """
+        Inference: reconstruct x and find optimal weights
+
+        Args:
+            x: [BS, T, D] observations
+
+        Returns:
+            x_recon: [BS, T, D] combined reconstruction
+            weights: [BS, K] optimal weights
+            expert_recons: list of K [BS, T, D] individual reconstructions
+        """
+        x = x.to(self.device)
+
+        # Get reconstruction from each expert
+        expert_recons = []
+        with torch.no_grad():
+            for expert in self.experts:
+                recon = expert.reconstruct(x)
+                expert_recons.append(recon)
+
+        # Convert to numpy for linear solver
+        x_np = x.cpu().numpy()
+        recons_np = [r.cpu().numpy() for r in expert_recons]
+
+        # Solve for weights
+        weights = self.gate.solve_batch(x_np, recons_np)
+
+        # Combine reconstructions
+        weights_torch = torch.tensor(weights, dtype=torch.float32, device=self.device)
+        x_recon = torch.zeros_like(x)
+        for k, recon in enumerate(expert_recons):
+            x_recon += weights_torch[:, k:k+1, None] * recon
+
+        return x_recon, weights, expert_recons
+
+    def get_latents(self, x: torch.Tensor) -> tuple:
+        """
+        Get latent representations from all experts
+
+        Args:
+            x: [BS, T, D] observations
+
+        Returns:
+            latents: list of K [BS, T, z_dim] latent sequences
+            weights: [BS, K] optimal weights
+        """
+        x = x.to(self.device)
+
+        latents = []
+        expert_recons = []
+        with torch.no_grad():
+            for expert in self.experts:
+                mus, _, _ = expert.encode(x)
+                latents.append(mus)
+                recon = expert.decode(mus)
+                expert_recons.append(recon)
+
+        # Solve for weights
+        x_np = x.cpu().numpy()
+        recons_np = [r.cpu().numpy() for r in expert_recons]
+        weights = self.gate.solve_batch(x_np, recons_np)
+
+        return latents, weights

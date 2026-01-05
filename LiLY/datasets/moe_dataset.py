@@ -13,6 +13,79 @@ from torch.utils.data import Dataset
 from typing import Optional, List, Tuple
 
 
+class MoEDomainDataset(Dataset):
+    """
+    PyTorch Dataset for single-domain data (used for training individual experts)
+
+    Each expert is trained on data from ONE specific domain.
+    Data is generated separately per domain with domain_id labels.
+    """
+
+    def __init__(
+        self,
+        directory: str,
+        dataset_name: str = "moe_data",
+        split: str = "train",
+        domain_id: int = 0
+    ):
+        """
+        Args:
+            directory: Root data directory
+            dataset_name: Name of the dataset folder
+            split: Data split ("train", "val", "test")
+            domain_id: Which domain's data to load
+        """
+        super().__init__()
+        self.domain_id = domain_id
+
+        # Try domain-specific file first, then filter from combined file
+        domain_path = os.path.join(directory, dataset_name, f"{split}_domain{domain_id}.npz")
+        combined_path = os.path.join(directory, dataset_name, f"{split}.npz")
+
+        if os.path.exists(domain_path):
+            # Load domain-specific file directly
+            self.npz = np.load(domain_path)
+            self.x = self.npz["x"]
+            self.z = self.npz["z"]
+            self.indices = list(range(len(self.x)))
+        elif os.path.exists(combined_path):
+            # Load combined file and filter by domain
+            self.npz = np.load(combined_path)
+            self.x = self.npz["x"]
+            self.z = self.npz["z"]
+
+            if "domain_id" in self.npz:
+                # Filter by domain_id
+                domain_ids = self.npz["domain_id"]
+                self.indices = np.where(domain_ids == domain_id)[0].tolist()
+            elif "weights" in self.npz:
+                # Infer domain from dominant weight
+                weights = self.npz["weights"]
+                # Use average weight across time to determine domain
+                avg_weights = weights.mean(axis=1)  # [N, K]
+                dominant_domain = avg_weights.argmax(axis=1)  # [N]
+                self.indices = np.where(dominant_domain == domain_id)[0].tolist()
+            else:
+                # No domain info, use all data (fallback)
+                self.indices = list(range(len(self.x)))
+        else:
+            raise FileNotFoundError(f"Data not found at {domain_path} or {combined_path}")
+
+    def __len__(self) -> int:
+        return len(self.indices)
+
+    def __getitem__(self, idx: int) -> dict:
+        real_idx = self.indices[idx]
+        x = torch.from_numpy(self.x[real_idx].astype('float32'))
+        z = torch.from_numpy(self.z[real_idx].astype('float32'))
+
+        return {
+            "x": x,          # [T, x_dim]
+            "z": z,          # [T, z_dim]
+            "domain_id": self.domain_id
+        }
+
+
 class MoEDataset(Dataset):
     """
     PyTorch Dataset for MoE-CRL data

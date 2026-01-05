@@ -1,6 +1,12 @@
 #########################
 # MoE-CRL Configuration #
 #########################
+#
+# Architecture:
+# - Training: Each expert trained INDEPENDENTLY on its domain data
+# - Inference: Linear solver gate finds optimal weights
+#   weights = argmin_w ||x - Σ w_k * x_k||² s.t. w on simplex
+#
 
 ROOT: '/srv/data/lily/data'
 LOG: '/srv/data/lily/log'
@@ -15,9 +21,9 @@ DATA_GEN:
     NOISE_TYPE: 'gaussian'  # or 'laplace'
     BASE_NOISE_STD: 0.1
     T: 200  # sequence length
-    N_TRAIN: 1000
-    N_VAL: 100
-    N_TEST: 100
+    N_TRAIN: 1000  # per domain
+    N_VAL: 100     # per domain
+    N_TEST: 100    # mixed domains for inference testing
 
 VAE:
     GPU: [0]
@@ -28,11 +34,10 @@ VAE:
     N_VAL_SAMPLES: 100
     LAG: 2
     LENGTH: 200
-    N_EXPERTS: 3
+    N_EXPERTS: 3        # Number of experts (one per domain/mechanism)
     LR: 1.0e-3
-    BETA: 2.0e-3      # KLD weight for initial timesteps
-    GAMMA: 1.0e-2     # KLD weight for transition prior
-    WEIGHT_SUP: 0.1   # Weight supervision loss (0 = unsupervised)
+    BETA: 2.0e-3        # KLD weight for initial timesteps
+    GAMMA: 1.0e-2       # KLD weight for transition prior
     INPUT_DIM: 10
     LATENT_DIM: 3
     ENC:
