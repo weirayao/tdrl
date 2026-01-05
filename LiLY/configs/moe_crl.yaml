@@ -1,0 +1,47 @@
+#########################
+# MoE-CRL Configuration #
+#########################
+
+ROOT: '/srv/data/lily/data'
+LOG: '/srv/data/lily/log'
+DATASET: 'moe_data'
+
+# Data Generation Settings (for reference)
+DATA_GEN:
+    Z_DIM: 3
+    X_DIM: 10
+    N_EXPERTS: 3
+    LAG: 2
+    NOISE_TYPE: 'gaussian'  # or 'laplace'
+    BASE_NOISE_STD: 0.1
+    T: 200  # sequence length
+    N_TRAIN: 1000
+    N_VAL: 100
+    N_TEST: 100
+
+VAE:
+    GPU: [0]
+    CPU: 4
+    TRAIN_BS: 32
+    VAL_BS: 64
+    EPOCHS: 100
+    N_VAL_SAMPLES: 100
+    LAG: 2
+    LENGTH: 200
+    N_EXPERTS: 3
+    LR: 1.0e-3
+    BETA: 2.0e-3      # KLD weight for initial timesteps
+    GAMMA: 1.0e-2     # KLD weight for transition prior
+    WEIGHT_SUP: 0.1   # Weight supervision loss (0 = unsupervised)
+    INPUT_DIM: 10
+    LATENT_DIM: 3
+    ENC:
+        HIDDEN_DIM: 128
+    DEC:
+        HIDDEN_DIM: 128
+        DIST: 'gaussian'
+    PIN: TRUE
+
+MCC:
+    FREQ: 0.2
+    CORR: 'Pearson'  # or 'Spearman'
