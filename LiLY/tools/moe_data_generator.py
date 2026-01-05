@@ -1,15 +1,21 @@
 """
-MoE-CRL Synthetic Data Generator
+MoE-CRL Synthetic Data Generator (Identifiable Version)
 
 Causal order: weights -> z -> x (weights are the first cause)
 
 Data Generation Process:
     Step 1: Generate mechanism weights sequence (first cause)
             weights_t in Simplex^{K-1}, t = 1, ..., T
-    Step 2: Use weights to combine multiple expert transitions
-            z_t = sum_k w_{t,k} * f_k(z_{t-L:t-1}, eps_t)
+    Step 2: Use weights to combine multiple expert transitions with NON-STATIONARY NOISE
+            z_t = sum_k w_{t,k} * f_k(z_{t-L:t-1}) + eps_t * sigma(weights_t)
+            Key for identifiability: noise variance depends on weights!
     Step 3: Apply mixing function to get observations
             x_t = g(z_t)
+
+Identifiability Theory:
+    - Non-stationary noise (variance changes with weights) ensures identifiability
+    - Each expert has distinct transition dynamics
+    - Mixing function is invertible (using orthogonal matrices)
 """
 
 import numpy as np
@@ -19,9 +25,14 @@ from scipy.stats import ortho_group
 
 class MoEDataGenerator:
     """
-    MoE-CRL Synthetic Data Generator
+    MoE-CRL Synthetic Data Generator with Identifiability Guarantees
 
     Causal order: weights -> z -> x
+
+    Key design for identifiability:
+    1. Non-stationary noise: variance modulated by weights
+    2. Expert-specific noise scales
+    3. Nonlinear but invertible transitions
     """
 
     def __init__(
@@ -29,9 +40,10 @@ class MoEDataGenerator:
         z_dim: int = 3,
         x_dim: int = 10,
         n_experts: int = 3,  # K=3 for perfect visualization
-        lag: int = 1,
+        lag: int = 2,
         n_mixing_layers: int = 3,
         neg_slope: float = 0.2,
+        noise_type: str = 'gaussian',  # 'gaussian' or 'laplace'
         seed: int = 42
     ):
         """
@@ -42,6 +54,7 @@ class MoEDataGenerator:
             lag: Number of time lags for transition
             n_mixing_layers: Number of layers in mixing function
             neg_slope: Negative slope for leaky ReLU
+            noise_type: 'gaussian' or 'laplace' (Laplace aids identifiability)
             seed: Random seed
         """
         self.z_dim = z_dim
@@ -50,22 +63,50 @@ class MoEDataGenerator:
         self.lag = lag
         self.n_mixing_layers = n_mixing_layers
         self.neg_slope = neg_slope
+        self.noise_type = noise_type
         self.rng = np.random.RandomState(seed)
 
-        # Initialize transition matrices for each expert
+        # Initialize transition matrices for each expert (different dynamics!)
         self.transition_matrices = [
-            self._init_transition_matrix() for _ in range(n_experts)
+            self._init_transition_matrix(k) for k in range(n_experts)
         ]
 
-        # Initialize mixing function parameters
+        # Initialize mixing function parameters (orthogonal for invertibility)
         self.mixing_matrices = self._init_mixing_matrices()
 
-    def _init_transition_matrix(self) -> np.ndarray:
-        """Initialize transition matrix for one expert with stability guarantee"""
+        # Expert-specific noise modulation matrix [z_dim, n_experts]
+        # Key for identifiability: different experts have different noise scales
+        self.noise_modulation = self._init_noise_modulation()
+
+    def _init_transition_matrix(self, expert_idx: int) -> np.ndarray:
+        """
+        Initialize transition matrix for one expert with stability guarantee
+        Each expert has systematically different dynamics
+        """
+        # Create base transition matrix
         A = self.rng.randn(self.z_dim, self.z_dim * self.lag) * 0.5
+
+        # Make each expert have distinct characteristics
+        # Expert 0: More diagonal (less cross-dependencies)
+        # Expert 1: More off-diagonal (more interactions)
+        # Expert 2: Mixed
+        if expert_idx == 0:
+            # Enhance diagonal
+            for i in range(self.z_dim):
+                for l in range(self.lag):
+                    A[i, l * self.z_dim + i] *= 1.5
+        elif expert_idx == 1:
+            # Enhance off-diagonal interactions
+            for i in range(self.z_dim):
+                for j in range(self.z_dim):
+                    if i != j:
+                        for l in range(self.lag):
+                            A[i, l * self.z_dim + j] *= 1.3
+        # Expert 2 keeps default
+
         # Ensure stability (spectral radius < 1)
         u, s, vh = np.linalg.svd(A, full_matrices=False)
-        s = np.clip(s, 0, 0.9)
+        s = np.clip(s, 0, 0.85)  # Slightly more conservative for stability
         return u @ np.diag(s) @ vh
 
     def _init_mixing_matrices(self) -> List[np.ndarray]:
@@ -85,28 +126,68 @@ class MoEDataGenerator:
             matrices.append(A)
         return matrices
 
+    def _init_noise_modulation(self) -> np.ndarray:
+        """
+        Initialize expert-specific noise modulation matrix
+        Key for identifiability: different experts have different noise variances
+        Similar to TDRL's modMat
+        """
+        # Each expert has different noise variance for each latent dimension
+        # Values in (0.05, 0.5) to ensure reasonable variation
+        modulation = self.rng.uniform(0.05, 0.5, (self.z_dim, self.n_experts))
+        return modulation
+
     def _leaky_relu(self, x: np.ndarray) -> np.ndarray:
-        """Leaky ReLU activation"""
+        """Leaky ReLU activation (invertible nonlinearity)"""
         return np.where(x > 0, x, self.neg_slope * x)
+
+    def _sample_noise(self, shape: tuple, scale: float = 1.0) -> np.ndarray:
+        """Sample noise from specified distribution"""
+        if self.noise_type == 'gaussian':
+            return self.rng.normal(0, scale, shape)
+        elif self.noise_type == 'laplace':
+            return self.rng.laplace(0, scale, shape)
+        else:
+            raise ValueError(f"Unknown noise type: {self.noise_type}")
 
     def transition_expert_k(self, z_history: np.ndarray, k: int) -> np.ndarray:
         """
-        Compute transition for expert k
+        Compute transition for expert k with nonlinearity
+
+        f_k(z_history) = LeakyReLU(A_k @ z_flat)
 
         Args:
             z_history: [lag, z_dim] history of latent states
             k: Expert index
 
         Returns:
-            [z_dim] mean of z_t
+            [z_dim] mean of z_t given history under expert k
         """
         z_flat = z_history.flatten()  # [lag * z_dim]
-        return self.transition_matrices[k] @ z_flat
+        # Apply transition matrix then nonlinearity
+        return self._leaky_relu(self.transition_matrices[k] @ z_flat)
+
+    def compute_noise_std(self, weights: np.ndarray) -> np.ndarray:
+        """
+        Compute noise standard deviation based on current weights
+
+        sigma(w) = modulation @ w  (weighted combination of expert noise scales)
+
+        This is KEY for identifiability!
+
+        Args:
+            weights: [K] current mechanism weights
+
+        Returns:
+            [z_dim] noise std for each latent dimension
+        """
+        # Weighted combination of expert-specific noise scales
+        return self.noise_modulation @ weights
 
     def mixing_function(self, z: np.ndarray) -> np.ndarray:
         """
         Mixing function: z -> x
-        Uses MLP with leaky ReLU
+        Uses MLP with leaky ReLU (invertible)
 
         Args:
             z: [z_dim] latent state
@@ -136,6 +217,7 @@ class MoEDataGenerator:
                 - 'cyclic': Cycle through all experts
                 - 'random_smooth': Random but smooth changes
                 - 'stationary': Fixed weights (baseline)
+                - 'piecewise': Discrete regime changes
 
         Returns:
             weights: [T, K] mechanism weights at each time step
@@ -198,6 +280,17 @@ class MoEDataGenerator:
             expert_idx = self.rng.randint(0, K)
             weights[:, expert_idx] = 1.0
 
+        elif mode == 'piecewise':
+            # Discrete regime changes (like TDRL's class-based approach)
+            n_segments = 4
+            segment_len = T // n_segments
+            for seg in range(n_segments):
+                start = seg * segment_len
+                end = (seg + 1) * segment_len if seg < n_segments - 1 else T
+                # Random expert for each segment
+                expert = seg % K
+                weights[start:end, expert] = 1.0
+
         else:
             raise ValueError(f"Unknown mode: {mode}")
 
@@ -208,18 +301,20 @@ class MoEDataGenerator:
         T: int,
         weights: Optional[np.ndarray] = None,
         weights_mode: str = 'smooth_transition',
-        noise_std: float = 0.1
+        base_noise_std: float = 0.1
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """
-        Generate complete data sequence
+        Generate complete data sequence with identifiability guarantees
 
         Causal order: weights -> z -> x
+
+        Key: noise variance is NON-STATIONARY (depends on weights)
 
         Args:
             T: Sequence length
             weights: Pre-specified weights [T, K], or None to generate
             weights_mode: Mode for weight generation (if weights is None)
-            noise_std: Standard deviation of transition noise
+            base_noise_std: Base noise standard deviation (scaled by modulation)
 
         Returns:
             x: [T, x_dim] observations
@@ -233,7 +328,7 @@ class MoEDataGenerator:
         # Step 2: Generate latent sequence
         z = np.zeros((T, self.z_dim))
 
-        # Initialize first `lag` time steps
+        # Initialize first `lag` time steps from prior
         for t in range(self.lag):
             z[t] = self.rng.randn(self.z_dim) * 0.5
 
@@ -246,10 +341,17 @@ class MoEDataGenerator:
             for k in range(self.n_experts):
                 z_mean += weights[t, k] * self.transition_expert_k(z_history, k)
 
-            # Add noise
-            z[t] = z_mean + self.rng.randn(self.z_dim) * noise_std
+            # Apply nonlinearity to transition output (like TDRL)
+            z_mean = self._leaky_relu(z_mean)
 
-        # Step 3: Generate observations
+            # KEY FOR IDENTIFIABILITY: Non-stationary noise
+            # Noise variance depends on current weights
+            noise_std = self.compute_noise_std(weights[t]) * base_noise_std
+            noise = self._sample_noise((self.z_dim,)) * noise_std
+
+            z[t] = z_mean + noise
+
+        # Step 3: Generate observations through mixing function
         x = np.array([self.mixing_function(z_t) for z_t in z])
 
         return x, z, weights
@@ -259,7 +361,7 @@ class MoEDataGenerator:
         n_sequences: int,
         T: int,
         weights_modes: Optional[List[str]] = None,
-        noise_std: float = 0.1
+        base_noise_std: float = 0.1
     ) -> dict:
         """
         Generate training dataset
@@ -268,10 +370,10 @@ class MoEDataGenerator:
             n_sequences: Number of sequences
             T: Length of each sequence
             weights_modes: List of weight generation modes to cycle through
-            noise_std: Transition noise std
+            base_noise_std: Base transition noise std
 
         Returns:
-            dict with keys: 'x', 'z', 'weights'
+            dict with keys: 'x', 'z', 'weights', 'noise_modulation'
         """
         if weights_modes is None:
             weights_modes = ['smooth_transition', 'oscillation', 'cyclic', 'random_smooth']
@@ -280,15 +382,16 @@ class MoEDataGenerator:
 
         for i in range(n_sequences):
             mode = weights_modes[i % len(weights_modes)]
-            x, z, w = self.generate_sequence(T, weights_mode=mode, noise_std=noise_std)
+            x, z, w = self.generate_sequence(T, weights_mode=mode, base_noise_std=base_noise_std)
             all_x.append(x)
             all_z.append(z)
             all_weights.append(w)
 
         return {
-            'x': np.stack(all_x),           # [N, T, x_dim]
-            'z': np.stack(all_z),           # [N, T, z_dim]
-            'weights': np.stack(all_weights) # [N, T, K]
+            'x': np.stack(all_x),             # [N, T, x_dim]
+            'z': np.stack(all_z),             # [N, T, z_dim]
+            'weights': np.stack(all_weights), # [N, T, K]
+            'noise_modulation': self.noise_modulation.copy()  # [z_dim, K]
         }
 
     def save_parameters(self, path: str):
@@ -297,10 +400,12 @@ class MoEDataGenerator:
             path,
             transition_matrices=np.array(self.transition_matrices),
             mixing_matrices=np.array(self.mixing_matrices, dtype=object),
+            noise_modulation=self.noise_modulation,
             z_dim=self.z_dim,
             x_dim=self.x_dim,
             n_experts=self.n_experts,
-            lag=self.lag
+            lag=self.lag,
+            noise_type=self.noise_type
         )
 
 
@@ -591,18 +696,27 @@ if __name__ == '__main__':
     output_dir = 'moe_demo_output'
     os.makedirs(output_dir, exist_ok=True)
 
-    # 1. Initialize generator
+    print("=" * 60)
+    print("MoE-CRL Data Generator (Identifiable Version)")
+    print("=" * 60)
+
+    # 1. Initialize generator with identifiability-aware settings
     generator = MoEDataGenerator(
         z_dim=3,
         x_dim=10,
         n_experts=3,
-        lag=1,
+        lag=2,  # Match TDRL
+        noise_type='gaussian',  # or 'laplace'
         seed=42
     )
 
+    print(f"\nNoise modulation matrix (key for identifiability):")
+    print(f"  Shape: {generator.noise_modulation.shape}")
+    print(f"  Values:\n{generator.noise_modulation}")
+
     # 2. Generate data with different modes
     T = 200
-    modes = ['smooth_transition', 'oscillation', 'cyclic', 'random_smooth']
+    modes = ['smooth_transition', 'oscillation', 'cyclic', 'random_smooth', 'piecewise']
 
     for mode in modes:
         print(f"\nGenerating data with mode: {mode}")
@@ -612,57 +726,8 @@ if __name__ == '__main__':
         print(f"  z shape: {z.shape}")
         print(f"  weights shape: {weights_true.shape}")
 
-        # 3. Visualize weights trajectory
-        viz = TriangleVisualizer()
+        # Show noise variance variation
+        noise_vars = np.array([generator.compute_noise_std(w) for w in weights_true])
+        print(f"  Noise std range: [{noise_vars.min():.3f}, {noise_vars.max():.3f}]")
 
-        fig, ax = plt.subplots(figsize=(8, 8))
-        viz.plot_space(ax)
-        viz.plot_trajectory(weights_true, ax, label='GT')
-        ax.set_title(f'Ground Truth Mechanism Trajectory ({mode})')
-        ax.legend()
-        plt.savefig(os.path.join(output_dir, f'trajectory_{mode}.png'),
-                   dpi=150, bbox_inches='tight')
-        plt.close()
-
-        # 4. Simulate noisy prediction
-        noise = np.random.randn(*weights_true.shape) * 0.1
-        weights_pred = weights_true + noise
-        weights_pred = np.exp(weights_pred)
-        weights_pred = weights_pred / weights_pred.sum(axis=1, keepdims=True)
-
-        # 5. Compare trajectories
-        fig = viz.compare_trajectories(
-            weights_true, weights_pred,
-            title=f'GT vs Predicted Weights ({mode})'
-        )
-        plt.savefig(os.path.join(output_dir, f'comparison_{mode}.png'),
-                   dpi=150, bbox_inches='tight')
-        plt.close()
-
-        # 6. Plot time series
-        fig = viz.plot_weight_timeseries(
-            weights_true, weights_pred,
-            title=f'Weight Time Series ({mode})'
-        )
-        plt.savefig(os.path.join(output_dir, f'timeseries_{mode}.png'),
-                   dpi=150, bbox_inches='tight')
-        plt.close()
-
-        # 7. Compute metrics
-        metrics = compute_weight_metrics(weights_true, weights_pred)
-        print(f"  Metrics: {metrics}")
-
-    # 8. Generate full dataset
-    print("\nGenerating full dataset...")
-    dataset = generator.generate_dataset(
-        n_sequences=100,
-        T=200,
-        weights_modes=modes
-    )
-
-    print(f"Dataset shapes:")
-    print(f"  x: {dataset['x'].shape}")
-    print(f"  z: {dataset['z'].shape}")
-    print(f"  weights: {dataset['weights'].shape}")
-
-    print(f"\nDemo outputs saved to: {output_dir}/")
+    print(f"\nDemo complete!")
